@@ -186,6 +186,8 @@ public class MainActivity extends Activity {
                 }, getAssets());
                 webView.post(new Runnable() {
                     @Override public void run() {
+                        /* [v161] 用户已在加载页点了「跳过更新」→ 别用网络结果覆盖 */
+                        if (skipUpdate) return;
                         if (html == null) { die("无法获取前端资源，请检查网络后重试"); return; }
                         webView.loadDataWithBaseURL("file:///android_asset/", html, "text/html", "utf-8", null);
                     }
@@ -634,41 +636,89 @@ public class MainActivity extends Activity {
     }
 
     /** [2.5.5] 启动加载页：进度条 + 百分比 + 速度 + 预计剩余时间（前端 HTML 取回后替换）。 */
+    /** [v161] 用户点了加载页的「跳过更新」：立刻用本地缓存启动，不再等网络。 */
+    private volatile boolean skipUpdate = false;
+
     private static final String LOADING_HTML =
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         + "<style>"
-        + "html,body{height:100%;margin:0;display:flex;align-items:center;justify-content:center;"
-        + "background:#fff;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#222}"
-        + ".box{width:80%;max-width:360px}"
-        + ".tt{font-size:15px;font-weight:600;text-align:center;margin-bottom:14px}"
-        + ".bar{height:8px;border-radius:5px;background:#eceef3;overflow:hidden}"
-        + ".fill{height:100%;width:0;border-radius:5px;background:linear-gradient(90deg,#4c7dff,#7aa2ff);transition:width .2s ease}"
-        + ".ind{width:38%;animation:sl 1.1s ease-in-out infinite}"
-        + "@keyframes sl{0%{margin-left:-38%}100%{margin-left:100%}}"
-        + ".pct{font-size:13px;font-weight:600;text-align:center;color:#4c7dff;margin-top:10px;min-height:18px}"
-        + ".meta{font-size:12px;text-align:center;color:#8a8f99;margin-top:6px;line-height:1.6;min-height:16px}"
+        + "html,body{height:100%;margin:0;overflow:hidden}"
+        + "body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;"
+        + "background:radial-gradient(120% 78% at 50% -12%,rgba(107,139,255,.18),transparent 62%),"
+        + "radial-gradient(95% 60% at 88% 104%,rgba(139,92,246,.11),transparent 68%),"
+        + "linear-gradient(180deg,#fbfcff 0%,#f5f8ff 42%,#ffffff 100%)}"
+        + ".wrap{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;"
+        + "justify-content:flex-start;padding-top:clamp(86px,19vh,215px)}"
+        + ".name{font-size:clamp(1.85rem,9.2vw,2.9rem);font-weight:800;letter-spacing:-.024em;"
+        + "line-height:1.05;white-space:nowrap;text-align:center;padding:0 12px;"
+        + "background:linear-gradient(168deg,rgba(210,224,255,.96) 0%,rgba(146,174,255,.72) 36%,"
+        + "rgba(158,126,248,.48) 70%,rgba(126,146,224,.28) 100%);"
+        + "-webkit-background-clip:text;background-clip:text;color:transparent;"
+        + "-webkit-text-fill-color:transparent;filter:drop-shadow(0 10px 30px rgba(96,132,255,.24));"
+        + "animation:nameIn .82s cubic-bezier(.22,1,.36,1) both}"
+        + "@keyframes nameIn{0%{opacity:0;transform:translateY(14px) scale(.985)}"
+        + "100%{opacity:1;transform:none}}"
+        + ".line{margin-top:28px;width:96px;height:2px;border-radius:2px;"
+        + "background:rgba(124,155,255,.16);overflow:hidden;position:relative}"
+        + ".line i{position:absolute;top:0;left:-42%;width:42%;height:100%;border-radius:2px;"
+        + "background:linear-gradient(90deg,transparent,rgba(124,155,255,.85),transparent);"
+        + "animation:sweep 1.15s ease-in-out infinite}"
+        + "@keyframes sweep{0%{left:-42%}100%{left:100%}}"
+        + ".prog{display:none;margin-top:28px;width:72%;max-width:260px}"
+        + ".prog.on{display:block}"
+        + ".bar{height:3px;border-radius:2px;background:rgba(124,155,255,.16);overflow:hidden}"
+        + ".fill{height:100%;width:0;border-radius:2px;"
+        + "background:linear-gradient(90deg,#6b8bff,#9db4ff);transition:width .18s ease}"
+        + ".pct{font-size:12px;font-weight:600;color:#6b8bff;text-align:center;margin-top:9px;"
+        + "min-height:16px;letter-spacing:.2px}"
+        + ".meta{font-size:11px;color:#9aa3b8;text-align:center;margin-top:4px;min-height:14px}"
+        + ".err{display:none;font-size:12.5px;color:#8b93a7;text-align:center;margin-top:16px;"
+        + "line-height:1.65;max-width:80%}"
+        + ".err.on{display:block}"
+        + ".sk{display:none;margin-top:22px;padding:9px 18px;border:1px solid rgba(124,155,255,.28);"
+        + "border-radius:10px;background:rgba(255,255,255,.7);color:#6b7891;font-size:12px;"
+        + "font-weight:600;font-family:inherit}"
+        + ".sk.on{display:block}"
+        + ".sk:active{background:rgba(124,155,255,.12)}"
         + "</style></head><body>"
-        + "<div class='box'>"
-        + "<div class='tt' id='tt'>正在连接服务器…</div>"
-        + "<div class='bar'><div class='fill ind' id='fl'></div></div>"
+        + "<div class='wrap'>"
+        + "<div class='name'>LingQiongBuddy</div>"
+        + "<div class='line' id='ln'><i></i></div>"
+        + "<div class='prog' id='pg'>"
+        + "<div class='bar'><div class='fill' id='fl'></div></div>"
         + "<div class='pct' id='pc'></div>"
         + "<div class='meta' id='mt'></div>"
         + "</div>"
+        + "<div class='err' id='er'></div>"
+        + "<button class='sk' id='sk' type='button'>跳过更新，用本地版本</button>"
+        + "</div>"
         + "<script>"
-        + "function _fmt(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB';}"
-        + "function _ft(s){if(s<60)return s+' 秒';var m=Math.floor(s/60),x=s%60;return m+' 分 '+x+' 秒';}"
-        + "function _draw(d,t,b){var f=document.getElementById('fl'),p=document.getElementById('pc'),m=document.getElementById('mt');"
+        + "var T0=Date.now(),SKIPPED=false,PROG=false;"
+        + "function _fmt(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';"
+        + "return (b/1048576).toFixed(2)+' MB';}"
+        + "function _ft(s){if(s<60)return s+' 秒';var m=Math.floor(s/60),x=s%60;"
+        + "return m+' 分 '+x+' 秒';}"
+        + "function _toProg(){if(PROG)return;PROG=true;"
+        + "var l=document.getElementById('ln'),p=document.getElementById('pg');"
+        + "if(l)l.style.display='none';if(p)p.className='prog on';}"
+        + "window.__lqLoad=function(d,t,b){_toProg();"
+        + "var f=document.getElementById('fl'),p=document.getElementById('pc'),m=document.getElementById('mt');"
         + "if(!f)return;"
-        + "if(t>0){f.className='fill';var pc=Math.floor(d*100/t);if(pc>100)pc=100;f.style.width=pc+'%';p.textContent=pc+'%';}"
-        + "else{f.className='fill ind';p.textContent='';}"
-        + "var s='';"
-        + "if(t>0){s=_fmt(d)+' / '+_fmt(t);}else{s=_fmt(d);}"
+        + "if(t>0){var c=Math.floor(d*100/t);if(c>100)c=100;f.style.width=c+'%';p.textContent=c+'%';}"
+        + "var s='';if(t>0){s=_fmt(d)+' / '+_fmt(t);}else{s=_fmt(d);}"
         + "if(b>0){s+='  ·  '+_fmt(b)+'/s';}"
         + "if(b>0&&t>0&&d<t){s+='  ·  剩余约 '+_ft(Math.ceil((t-d)/b));}"
-        + "m.textContent=s;}"
-        + "window.__lqLoad=function(d,t,b){_draw(d,t,b);};"
-        + "window.__lqStatus=function(s){var e=document.getElementById('tt');if(e)e.textContent=s;};"
+        + "m.textContent=s;};"
+        + "window.__lqStatus=function(s){var e=document.getElementById('er');if(!e)return;"
+        + "var f=/失败|错误|无法|没有可用|超时/.test(String(s||''));"
+        + "if(f){e.className='err on';e.textContent=String(s);}else{e.className='err';e.textContent='';}};"
+        + "setInterval(function(){var s=Math.floor((Date.now()-T0)/1000);"
+        + "if(s>=15){var b=document.getElementById('sk');if(b&&!SKIPPED)b.className='sk on';}},1000);"
+        + "document.getElementById('sk').onclick=function(){if(SKIPPED)return;SKIPPED=true;"
+        + "this.disabled=true;this.textContent='正在载入本地版本…';"
+        + "try{AndroidSystem.skipUpdateNow();}catch(err){this.textContent='跳过失败：'+err;"
+        + "SKIPPED=false;this.disabled=false;}};"
         + "</script></body></html>";
 
     /** 校验失败：提示后退出（不给任何可用界面）。 */
@@ -1047,6 +1097,43 @@ public class MainActivity extends Activity {
     }
 
     public class SystemBridge {
+
+        /**
+         * [v161] 加载页「跳过更新」按钮：立刻用私有目录里的缓存 HTML 启动。
+         * 用于「热更卡住再也进不去」的救援 —— 不等网络，直接用上一次成功的版本。
+         */
+        @JavascriptInterface
+        public void skipUpdateNow() {
+            if (skipUpdate) return;
+            skipUpdate = true;
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    String cached = null;
+                    try {
+                        cached = FrontLoader.readCachedHtml(getFilesDir());
+                    } catch (Throwable ignore) {}
+                    final String html = cached;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (html != null && html.length() > 1000) {
+                                    webView.loadDataWithBaseURL("file:///android_asset/", html, "text/html", "utf-8", null);
+                                } else {
+                                    skipUpdate = false;
+                                    webView.evaluateJavascript(
+                                        "window.__lqStatus&&window.__lqStatus('本地还没有可用版本，请连网后重试')", null);
+                                    webView.evaluateJavascript(
+                                        "try{document.getElementById('sk').textContent='本地还没有可用版本';"
+                                        + "document.getElementById('sk').disabled=true;}catch(e){}", null);
+                                }
+                            } catch (Throwable ignore) {}
+                        }
+                    });
+                }
+            }, "lqb-skip-update").start();
+        }
 
         private android.media.AudioManager _am() {
             return (android.media.AudioManager) getSystemService(android.content.Context.AUDIO_SERVICE);

@@ -588,52 +588,69 @@ public class FrontLoader {
                 if (cb != null) cb.onProgress(0, needBytes, 0);
                 long got = 0, tLast = System.currentTimeMillis();
                 int doneCnt = 0;
-                for (int i = 0; i < n; i++) {
-                    if (have[i]) continue;
-                    // ★[v88] 硬时限：到点立刻放弃，已下好的块留作续传（绝不无限等）
-                    if (hardDeadline > 0 && System.currentTimeMillis() > hardDeadline) {
-                        if (cb != null) cb.onStatus("更新超时，先用已有版本启动…");
+                // ★[v153] 修复「永久卡在加载页」的致命 bug。
+                //   旧实现：单块 while(true) 无限重试，且内层不检查 hardDeadline，
+                //   而 loadBest 又传了 0（不限时）→ 只要某块一直失败就永远出不来，
+                //   界面卡死在加载页，既进不去也不报错。
+                //   新实现：多轮有限重试（每轮把还没成功的块过一遍），
+                //   · 慢 → 继续重试，绝不因为慢就切走（符合用户要求）
+                //   · 确实拿不到 → 结束重试，用本地缓存启动（不会变砖），
+                //     已下好的块全部保留，下次启动自动续传，不重复下载
+                final int MAX_ROUND = 4;
+                for (int round = 0; round < MAX_ROUND; round++) {
+                    boolean roundAllOk = true;
+                    for (int i = 0; i < n; i++) {
+                        if (have[i]) continue;
+                        // 硬时限（有值时才生效）与用户中断，都在每块前检查
+                        if (hardDeadline > 0 && System.currentTimeMillis() > hardDeadline) {
+                            if (cb != null) cb.onStatus("更新超时，先用已有版本启动…");
+                            return null;
+                        }
+                        if (Thread.currentThread().isInterrupted()) return null;
+                        byte[] blk = httpGetBytes(chunkBase + ids[i], 12000, 15000);
+                        if (blk == null || blk.length <= 16) {
+                            roundAllOk = false;
+                            continue;
+                        }
+                        File f = new File(chunkDir, ids[i]);
+                        File tmp = new File(f.getAbsolutePath() + ".tmp");
+                        FileOutputStream o = new FileOutputStream(tmp);
+                        try { o.write(blk); } finally { try { o.close(); } catch (Throwable ig) {} }
+                        if (!tmp.renameTo(f)) { try { f.delete(); } catch (Throwable ig) {} tmp.renameTo(f); }
+                        have[i] = true;
+                        got += blk.length;
+                        doneCnt++;
+                        long now = System.currentTimeMillis();
+                        if (cb != null) {
+                            long dt = now - tLast;
+                            long bps = dt > 0 ? (got * 1000L / dt) : 0;
+                            long avg = (n > 0 && totalLen > 0) ? (totalLen / n) : 65536L;
+                            if (avg <= 0) avg = 65536L;
+                            long estDone = got;
+                            long estTotal = avg * miss;
+                            if (estDone > estTotal) estTotal = estDone;
+                            cb.onProgress(estDone, estTotal, bps);
+                        }
+                        if (now - tLast >= 500) tLast = now;
+                    }
+                    if (roundAllOk) break;
+                    int left = 0;
+                    for (int i = 0; i < n; i++) if (!have[i]) left++;
+                    if (left == 0) break;
+                    if (round + 1 < MAX_ROUND) {
+                        if (cb != null) cb.onStatus("网络不稳定，第 " + (round + 2) + " 轮重试（还剩 "
+                                + left + " 块）…");
+                        try { Thread.sleep(800L + 700L * round); } catch (Throwable ig) {}
+                    }
+                }
+                // 轮次用完仍有缺失 → 不再无限等，交给上层用本地缓存启动（可续传）
+                {
+                    int leftFinal = 0;
+                    for (int i = 0; i < n; i++) if (!have[i]) leftFinal++;
+                    if (leftFinal > 0) {
+                        if (cb != null) cb.onStatus("有 " + leftFinal + " 块没下下来，先用本地版本启动（下次启动继续补全）…");
                         return null;
                     }
-                    // ★[v88] readTimeout 由 0（永不超时）改为 15 秒 —— 这是卡死主因
-                    // ★[v121] ⑤ 块下载失败 → 一直重试，绝不 return null 换版本。
-                    //   用户明确要求：下不下来就一直下，不要下到一半突然切走。
-                    byte[] blk = null;
-                    int _try = 0;
-                    while (true) {
-                        blk = httpGetBytes(chunkBase + ids[i], 12000, 15000);
-                        if (blk != null && blk.length > 16) break;
-                        _try++;
-                        if (cb != null) {
-                            long _avg = (n > 0 && totalLen > 0) ? (totalLen / n) : 65536L;
-                            if (_avg <= 0) _avg = 65536L;
-                            cb.onStatus("网络不稳定，正在重试（第 " + _try + " 次）· 已下载 "
-                                    + fmtSize(got) + " / " + fmtSize(_avg * miss));
-                        }
-                        try { Thread.sleep(Math.min(5000L, 500L * _try)); } catch (Throwable ig) {}
-                        // 用户主动退出 App 时不至于永远挂着：每 30 次检查一次线程中断
-                        if (_try % 30 == 0 && Thread.currentThread().isInterrupted()) return null;
-                    }
-                    File f = new File(chunkDir, ids[i]);
-                    File tmp = new File(f.getAbsolutePath() + ".tmp");
-                    FileOutputStream o = new FileOutputStream(tmp);
-                    try { o.write(blk); } finally { try { o.close(); } catch (Throwable ig) {} }
-                    if (!tmp.renameTo(f)) { try { f.delete(); } catch (Throwable ig) {} tmp.renameTo(f); }
-                    got += blk.length;
-                    doneCnt++;
-                    long now = System.currentTimeMillis();
-                    // ★[v88] 进度按【块数】算，total=miss（原来把 total 传成 got，永远 100%）
-                    if (cb != null) {
-                        long dt = now - tLast;
-                        long bps = dt > 0 ? (got * 1000L / dt) : 0;
-                        long avg = (n > 0 && totalLen > 0) ? (totalLen / n) : 65536L;
-                        if (avg <= 0) avg = 65536L;
-                        long estDone = got;
-                        long estTotal = avg * miss;
-                        if (estDone > estTotal) estTotal = estDone;
-                        cb.onProgress(estDone, estTotal, bps);
-                    }
-                    if (now - tLast >= 500) tLast = now;
                 }
             } else if (cb != null) {
                 cb.onStatus("准备就绪，正在启动…");
@@ -762,8 +779,11 @@ public class FrontLoader {
             // ★[v121] ⑤ 原来这里给 20 秒硬时限，超时就返回 null → 界面立刻退回旧缓存，
             //   用户看到的就是「下载到一半突然切换走了」。现在传 0 = 不限时，
             //   块下载失败会一直重试（见 loadV3 ③），绝不半途换版本。
+            // ★[v153] 原来传 0L（不限时），配合内层无限重试 = 永久卡住。
+            //   现在内层已改为有限轮次，这里再给 10 分钟上限做最后安全阀，
+            //   超时就用本地缓存启动（不会变砖）。
             String h = loadV3(PACK_URL_V3, CHUNK_URL_BASE, chunkDir, mcPath,
-                    timeoutMs, cb, am, 0L);
+                    timeoutMs, cb, am, System.currentTimeMillis() + 600000L);
             if (h != null && h.length() > 0) {
                 writeCachedHtml(filesDir, h);
                 return h;
