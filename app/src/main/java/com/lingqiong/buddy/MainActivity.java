@@ -62,11 +62,10 @@ public class MainActivity extends Activity {
     private volatile boolean isForeground = false;
     private PowerManager.WakeLock wakeLock;
 
-    /* ===== [v139] 返回键：先逐层关界面，退无可退才离开 App =====
-       原来没有重写 onBackPressed，按返回键直接 finish() —— 用户在任何
-       二级界面按一下都会直接退出 App。现在交给前端 lqBack() 判断：
-       有浮层 / 子页面就先关掉并返回 true；前端说没得退了，
-       才 moveTaskToBack 退到后台（不杀进程，回来还是原样）。 */
+    /* [v2.10.0] 返回键：先交给前端 lqBack() 判断；
+       退无可退（已在主页面）时双击才退出。 */
+    private long lastBackTime = 0;
+
     @Override
     public void onBackPressed() {
         if (webView == null) { try { moveTaskToBack(true); } catch (Throwable t) { finish(); } return; }
@@ -77,7 +76,16 @@ public class MainActivity extends Activity {
                     @Override
                     public void onReceiveValue(String v) {
                         if (v != null && v.indexOf('1') >= 0) return;
-                        try { moveTaskToBack(true); } catch (Throwable t) { finish(); }
+                        long now = System.currentTimeMillis();
+                        if (now - lastBackTime < 2000) {
+                            lastBackTime = 0;
+                            try { moveTaskToBack(true); } catch (Throwable t) { finish(); }
+                        } else {
+                            lastBackTime = now;
+                            try {
+                                Toast.makeText(MainActivity.this, "再按一次退出", Toast.LENGTH_SHORT).show();
+                            } catch (Throwable t) {}
+                        }
                     }
                 });
         } catch (Throwable t) {
@@ -1186,6 +1194,108 @@ public class MainActivity extends Activity {
                 return "ok";
             } catch (Throwable t) { return "error:" + t.getMessage(); }
         }
+        /* ===== [v2.10.0] 定时任务自启动 / 电池优化 ===== */
+
+        /** 是否已在电池优化白名单（ok / no / unknown） */
+        @JavascriptInterface
+        public String batteryOptStatus() {
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm == null) return "unknown";
+                return pm.isIgnoringBatteryOptimizations(getPackageName()) ? "ok" : "no";
+            } catch (Throwable t) { return "unknown"; }
+        }
+
+        /** 精确闹钟是否可用（Android 12+ 需要用户授权） */
+        @JavascriptInterface
+        public String exactAlarmOk() {
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                    if (am == null) return "unknown";
+                    return am.canScheduleExactAlarms() ? "ok" : "no";
+                }
+                return "ok";
+            } catch (Throwable t) { return "unknown"; }
+        }
+
+        /** 跳「忽略电池优化」授权页 */
+        @JavascriptInterface
+        public void openBatterySettings() {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        try {
+                            Intent i2 = new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                            startActivity(i2);
+                        } catch (Throwable t2) {}
+                    }
+                }
+            });
+        }
+
+        /** 跳「应用详情」页（自启动/后台管理一般在里面） */
+        @JavascriptInterface
+        public void openAppDetails() {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                        i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable t) {}
+                }
+            });
+        }
+
+        /** 跳「精确闹钟」授权页（Android 12+） */
+        @JavascriptInterface
+        public void openExactAlarmSettings() {
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= 31) {
+                            Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM);
+                            i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                            return;
+                        }
+                        Intent i2 = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                        i2.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i2);
+                    } catch (Throwable t) {}
+                }
+            });
+        }
+
+        /* ===== [v2.10.0] 通用通知（插件/远程协助等调用） ===== */
+        @JavascriptInterface
+        public void notify(String title, String body) {
+            try {
+                ensureChannel(DONE_CHANNEL_ID, "AI 完成提醒", NotificationManager.IMPORTANCE_DEFAULT);
+                NotificationManager m = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (m == null) return;
+                Intent open = new Intent(MainActivity.this, MainActivity.class);
+                open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        ? PendingIntent.FLAG_IMMUTABLE : 0;
+                PendingIntent pi = PendingIntent.getActivity(MainActivity.this, 0, open, piFlags);
+                Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(MainActivity.this, DONE_CHANNEL_ID)
+                        : new Notification.Builder(MainActivity.this);
+                b.setContentTitle(title == null || title.isEmpty() ? "LingQiongBuddy" : title)
+                 .setContentText(body == null ? "" : body)
+                 .setSmallIcon(android.R.drawable.stat_notify_chat)
+                 .setAutoCancel(true)
+                 .setContentIntent(pi);
+                m.notify(21001, b.build());
+            } catch (Throwable ignore) {}
+        }
+
         @JavascriptInterface
         public String getSdkVersion() {
             return String.valueOf(Build.VERSION.SDK_INT);

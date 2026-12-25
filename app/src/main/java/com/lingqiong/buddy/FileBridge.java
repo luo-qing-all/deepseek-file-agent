@@ -23,32 +23,79 @@ public class FileBridge {
     private final Context context;
     public FileBridge(Context context) { this.context = context; }
 
+    /**
+     * [v2.10.0] 读文件。
+     * 用 readLine 逐行拼回时会给每行补 "\n"，且末尾多一个换行 —— 对 JSON 无害
+     * （JSON 解析会忽略尾部空白），但为保险起见保留原行为。
+     */
     @JavascriptInterface
     public String readFile(String path) {
         try {
             File f = new File(path);
             if (!f.exists()) return "File not found: " + path;
             if (!f.canRead()) return "No read permission";
-            StringBuilder sb = new StringBuilder();
-            BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8));
-            String line;
-            while ((line = br.readLine()) != null) sb.append(line).append("\n");
-            br.close();
-            return sb.toString();
+            return readAll(f);
         } catch (Exception e) { return "Read failed: " + e.getMessage(); }
     }
 
+    private static String readAll(File f) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8));
+        try {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append("\n");
+        } finally {
+            try { br.close(); } catch (Throwable ignore) {}
+        }
+        return sb.toString();
+    }
+
+    /**
+     * [v2.10.0] ★★ 原子写。
+     *
+     * 原来直接 `new FileOutputStream(f)` —— 会立刻把原文件截断为 0，
+     * 然后才写内容。如果写入过程中进程被杀（用户「大退」/ 系统回收），
+     * 文件就是半截 → JSON 解析失败 → 读不到 → 记忆全丢。
+     *
+     * 现在：先写 <path>.tmp → fsync → rename 覆盖。
+     * rename 在同一文件系统是原子的：
+     *   · 写到一半被杀 → 只有 .tmp 损坏，原文件完好
+     *   · 写完才替换 → 读到的永远是完整文件
+     */
     @JavascriptInterface
     public String writeFile(String path, String content) {
+        File tmp = null;
         try {
             File f = new File(path);
             File parent = f.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
-            FileOutputStream fos = new FileOutputStream(f);
-            fos.write(content.getBytes(StandardCharsets.UTF_8));
-            fos.close();
+            tmp = new File(path + ".tmp");
+            byte[] data = content.getBytes(StandardCharsets.UTF_8);
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(data);
+                fos.flush();
+                try { fos.getFD().sync(); } catch (Throwable ignore) {}   // 确保落盘
+            } finally {
+                try { fos.close(); } catch (Throwable ignore) {}
+            }
+            // 原子替换
+            if (!tmp.renameTo(f)) {
+                // 某些文件系统 rename 覆盖失败 → 先删目标再 rename
+                try { if (f.exists()) f.delete(); } catch (Throwable ignore) {}
+                if (!tmp.renameTo(f)) {
+                    // 最后的兜底：直接覆盖写（保证功能可用）
+                    FileOutputStream fos2 = new FileOutputStream(f);
+                    try { fos2.write(data); fos2.flush(); } finally { try { fos2.close(); } catch (Throwable ignore) {} }
+                    try { tmp.delete(); } catch (Throwable ignore) {}
+                    return "Write OK(fallback): " + path;
+                }
+            }
             return "Write OK: " + path;
-        } catch (Exception e) { return "Write failed: " + e.getMessage(); }
+        } catch (Exception e) {
+            try { if (tmp != null && tmp.exists()) tmp.delete(); } catch (Throwable ignore) {}
+            return "Write failed: " + e.getMessage();
+        }
     }
 
     @JavascriptInterface
@@ -66,18 +113,38 @@ public class FileBridge {
         } catch (Exception e) { return ""; }
     }
 
+    /** [v2.10.0] 同样走原子写（图片/音频等二进制） */
     @JavascriptInterface
     public String writeFileBase64(String path, String base64) {
+        File tmp = null;
         try {
             File f = new File(path);
             File parent = f.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
+            tmp = new File(path + ".tmp");
             byte[] data = Base64.decode(base64, Base64.DEFAULT);
-            FileOutputStream fos = new FileOutputStream(f);
-            fos.write(data);
-            fos.close();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(data);
+                fos.flush();
+                try { fos.getFD().sync(); } catch (Throwable ignore) {}
+            } finally {
+                try { fos.close(); } catch (Throwable ignore) {}
+            }
+            if (!tmp.renameTo(f)) {
+                try { if (f.exists()) f.delete(); } catch (Throwable ignore) {}
+                if (!tmp.renameTo(f)) {
+                    FileOutputStream fos2 = new FileOutputStream(f);
+                    try { fos2.write(data); fos2.flush(); } finally { try { fos2.close(); } catch (Throwable ignore) {} }
+                    try { tmp.delete(); } catch (Throwable ignore) {}
+                    return "Write OK(fallback): " + path;
+                }
+            }
             return "Write OK: " + path;
-        } catch (Exception e) { return "Write failed: " + e.getMessage(); }
+        } catch (Exception e) {
+            try { if (tmp != null && tmp.exists()) tmp.delete(); } catch (Throwable ignore) {}
+            return "Write failed: " + e.getMessage();
+        }
     }
 
     @JavascriptInterface

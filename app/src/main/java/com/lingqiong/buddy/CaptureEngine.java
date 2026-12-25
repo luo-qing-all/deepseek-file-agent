@@ -252,8 +252,17 @@ public class CaptureEngine implements Runnable {
                 int n = c.sin.read(buf);
                 if (n < 0) break;
                 onServerData(c, buf, 0, n);
-                sendTcp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, c.mySeq, c.clientSeq, 0x18, buf, n); // PSH|ACK
-                c.mySeq = (c.mySeq + n) & 0xffffffffL;
+                /* [v2.10.0] ★★ 按 MSS 分片发送。
+                   原来一次读 16384 字节直接封成 IP 包写 TUN，
+                   但 MTU=1500 且 DF=1（不分片）→ 内核直接丢弃超长包
+                   → 网页/图片/视频的大块数据全部丢失 = 「断网」。 */
+                int __off = 0;
+                while (__off < n) {
+                    int __chunk = Math.min(n - __off, 1400);
+                    sendTcp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, c.mySeq, c.clientSeq, 0x18, buf, __off, __chunk); // PSH|ACK
+                    c.mySeq = (c.mySeq + __chunk) & 0xffffffffL;
+                    __off += __chunk;
+                }
                 if (c.record != null) c.record.down += n;
             }
         } catch (Throwable ignore) {}
@@ -347,8 +356,14 @@ public class CaptureEngine implements Runnable {
             InputStream in2 = c.localSock.getInputStream();
             int n;
             while (running && !c.closed && (n = in2.read(buf)) > 0) {
-                sendTcp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, c.mySeq, c.clientSeq, 0x18, buf, n);
-                c.mySeq = (c.mySeq + n) & 0xffffffffL;
+                /* [v2.10.0] 同样按 MSS 分片（MITM 解密路径） */
+                int __off2 = 0;
+                while (__off2 < n) {
+                    int __chunk2 = Math.min(n - __off2, 1400);
+                    sendTcp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, c.mySeq, c.clientSeq, 0x18, buf, __off2, __chunk2);
+                    c.mySeq = (c.mySeq + __chunk2) & 0xffffffffL;
+                    __off2 += __chunk2;
+                }
                 if (c.record != null) c.record.down += n;
             }
         } catch (Throwable ignore) {}
@@ -389,7 +404,10 @@ public class CaptureEngine implements Runnable {
                 DatagramSocket ds = new DatagramSocket();
                 try { if (service != null) service.protect(ds); } catch (Throwable ignore) {}  // 关键：绕过 VPN
                 ds.connect(InetAddress.getByAddress(dstIp), dstPort);
-                ds.setSoTimeout(30000);
+                /* [v2.10.0] ★ 超时改 1 秒 + 不再因此关闭连接。
+                   原来 setSoTimeout(30000)，readUdp 的 receive 超时就 break 关闭。
+                   微信/抖音用 QUIC（UDP 443），30 秒就被砍 → 反复重连 → 「没网」。 */
+                ds.setSoTimeout(1000);
                 c.sock = ds;
             } catch (Throwable e) {
                 udpConns.remove(key);
@@ -408,6 +426,9 @@ public class CaptureEngine implements Runnable {
 
     private void readUdp(final UdpConn c) {
         byte[] buf = new byte[65535];
+        /* [v2.10.0] ★ UDP 大包上限：1500(MTU) - 20(IP) - 8(UDP) = 1472。
+           超过会超 MTU 被丢。QUIC 包通常 ≤1200，截断影响小。 */
+        final int UDP_MAX = 1472;
         while (running) {
             try {
                 DatagramPacket dp = new DatagramPacket(buf, buf.length);
@@ -416,10 +437,16 @@ public class CaptureEngine implements Runnable {
                 int n = dp.getLength();
                 if (n > 0) {
                     if (c.record != null) c.record.down += n;
-                    sendUdp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, dp.getData(), n);
+                    int __len = Math.min(n, UDP_MAX);
+                    sendUdp(c.dstIp, c.srcIp, c.dstPort, c.srcPort, dp.getData(), __len);
                 }
+            } catch (java.net.SocketTimeoutException te) {
+                /* [v2.10.0] ★ 超时不是错误：只是这一秒没数据。
+                   空闲超过 5 分钟才回收，避免 QUIC 长连接被反复切断。 */
+                if (System.currentTimeMillis() - c.lastActive > 300000L) break;
+                continue;
             } catch (Throwable e) {
-                break; // 超时 / 关闭
+                break; // socket 关闭 / 致命错误
             }
         }
         udpConns.remove(c.key);
@@ -433,8 +460,14 @@ public class CaptureEngine implements Runnable {
         }
     }
 
+    /** [v2.10.0] 分片重载：从 payload 的 payloadOff 处取 payloadLen 字节 */
     private void sendTcp(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
                          long seq, long ack, int flags, byte[] payload, int payloadLen) {
+        sendTcp(srcIp, dstIp, srcPort, dstPort, seq, ack, flags, payload, 0, payloadLen);
+    }
+
+    private void sendTcp(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
+                         long seq, long ack, int flags, byte[] payload, int payloadOff, int payloadLen) {
         int tcpHdr = 20;
         int total = 20 + tcpHdr + payloadLen;
         byte[] pkt = new byte[total];
@@ -464,7 +497,7 @@ public class CaptureEngine implements Runnable {
         pkt[t + 14] = (byte) 0xff; pkt[t + 15] = (byte) 0xff;  // window 65535
         pkt[t + 16] = 0; pkt[t + 17] = 0;
         pkt[t + 18] = 0; pkt[t + 19] = 0;
-        if (payload != null && payloadLen > 0) System.arraycopy(payload, 0, pkt, t + 20, payloadLen);
+        if (payload != null && payloadLen > 0) System.arraycopy(payload, payloadOff, pkt, t + 20, payloadLen);
         int tcpSum = tcpChecksum(srcIp, dstIp, pkt, t, tcpHdr + payloadLen);
         pkt[t + 16] = (byte) ((tcpSum >> 8) & 0xff);
         pkt[t + 17] = (byte) (tcpSum & 0xff);
