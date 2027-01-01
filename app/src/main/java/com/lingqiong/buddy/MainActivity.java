@@ -17,6 +17,8 @@ import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.webkit.JavascriptInterface;
@@ -62,6 +64,15 @@ public class MainActivity extends Activity {
     private volatile boolean isForeground = false;
     private PowerManager.WakeLock wakeLock;
 
+    /* ===== [2.11.0] 后台心跳：每 800ms 由原生推一次 window.__lqKick() =====
+       WebView 在后台时 JS 定时器会被 Chromium 节流（先 1s，5 分钟后 1 分钟一次），
+       流式渲染就停在那儿不动。原生 Handler 不受这个节流，由它来敲一下 JS，
+       JS 那边收到就丢掉被节流的定时器、立刻重绘一帧（见 index.html __lqKickCb）。
+       workCount 记录「还有几路生成在跑」，onPause 时靠它判断要不要重新拉起保活。 */
+    private volatile int workCount = 0;
+    private Handler kickHandler = null;
+    private Runnable kickTask = null;
+
     /* [v2.10.0] 返回键：先交给前端 lqBack() 判断；
        退无可退（已在主页面）时双击才退出。 */
     private long lastBackTime = 0;
@@ -98,6 +109,13 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         webView = new WebView(this);
         setContentView(webView);
+        /* [2.11.0] 页面不可见时不要把渲染进程降级（默认会 waive），
+           否则系统内存一紧张就回收渲染进程 → 页面重载 → 对话状态被重置。 */
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
+            }
+        } catch (Throwable ignore) {}
 
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -349,11 +367,22 @@ public class MainActivity extends Activity {
         // 这里立刻恢复，配合已有的 WakeLock + 前台服务，后台也能继续干活。
         // 只恢复 JS 定时器；不在这里调 onResume()，避免 WebView 可见性状态错乱
         try { if (webView != null) webView.resumeTimers(); } catch (Throwable ignore) {}
+        /* [2.11.0] 后台保活：此刻 Activity 还可见，启动最稳（targetSdk 28 无后台启动限制）。
+           只要有生成在跑，就把前台服务重新拉一次 + 打开原生心跳。 */
+        try { if (workCount > 0) { pullForegroundService("AI 正在生成"); startKick(); } } catch (Throwable ignore) {}
     }
 
     @Override
     protected void onDestroy() {
-        try { releaseWake(); } catch (Throwable ignore) {}
+        /* [2.11.0] 只有真退出（isFinishing）才拆保活；Activity 被系统重建时不能拆，
+           否则页面还在、保活没了。 */
+        try {
+            if (isFinishing()) {
+                stopKick();
+                releaseWake();
+                try { stopService(new Intent(MainActivity.this, LqbForegroundService.class)); } catch (Throwable ignore) {}
+            }
+        } catch (Throwable ignore) {}
         super.onDestroy();
     }
 
@@ -376,25 +405,71 @@ public class MainActivity extends Activity {
         try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignore) {}
     }
 
+    /* ===== [2.11.0] 原生心跳 / 前台服务拉起 ===== */
+
+    /** 30 分钟兜底自动停心跳，避免忘了停一直耗电。 */
+    private final Runnable kickStopTask = new Runnable() { public void run() { stopKick(); } };
+
+    private void pullForegroundService(String title) {
+        try {
+            Intent svc = new Intent(MainActivity.this, LqbForegroundService.class);
+            svc.setAction(LqbForegroundService.ACTION_START);
+            svc.putExtra(LqbForegroundService.EXTRA_TITLE, title == null ? "AI 正在生成" : title);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc);
+            else startService(svc);
+        } catch (Throwable ignore) {}
+    }
+
+    /** 每 800ms 敲一次 JS（window.__lqKick）并续期唤醒锁。 */
+    private void startKick() {
+        try {
+            if (kickHandler == null) kickHandler = new Handler(Looper.getMainLooper());
+            if (kickTask == null) {
+                kickTask = new Runnable() {
+                    public void run() {
+                        try {
+                            if (webView != null) webView.evaluateJavascript("window.__lqKick&&window.__lqKick()", null);
+                        } catch (Throwable ignore) {}
+                        try { acquireWake(); } catch (Throwable ignore) {}
+                        try { if (kickHandler != null) kickHandler.postDelayed(this, 800L); } catch (Throwable ignore) {}
+                    }
+                };
+            }
+            if (kickHandler != null) {
+                kickHandler.removeCallbacks(kickTask);
+                kickHandler.postDelayed(kickTask, 800L);
+                kickHandler.removeCallbacks(kickStopTask);
+                kickHandler.postDelayed(kickStopTask, 30L * 60L * 1000L);
+            }
+        } catch (Throwable ignore) {}
+    }
+
+    private void stopKick() {
+        try { if (kickHandler != null && kickTask != null) kickHandler.removeCallbacks(kickTask); } catch (Throwable ignore) {}
+        try { if (kickHandler != null) kickHandler.removeCallbacks(kickStopTask); } catch (Throwable ignore) {}
+    }
+
     /** 生成开始：持有唤醒锁 + 启动前台服务（防止 App 切后台/熄屏被冻结）。 */
     public void workBegin(final String title) {
         runOnUiThread(new Runnable() { public void run() {
+            workCount++;
             acquireWake();
-            try {
-                Intent svc = new Intent(MainActivity.this, LqbForegroundService.class);
-                svc.setAction(LqbForegroundService.ACTION_START);
-                svc.putExtra(LqbForegroundService.EXTRA_TITLE, title == null ? "AI 正在生成" : title);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svc);
-                else startService(svc);
-            } catch (Throwable ignore) {}
+            pullForegroundService(title);
+            /* [2.11.0] 在后台开始生成（如定时任务触发）时，原生心跳也得起来 */
+            try { if (!isForeground) startKick(); } catch (Throwable ignore) {}
         }});
     }
 
     /** 生成结束：释放唤醒锁 + 停止前台服务；后台运行或耗时较长时发「完成」通知。 */
     public void workEnd(final String convTitle, final String digest, final long elapsedMs) {
         runOnUiThread(new Runnable() { public void run() {
-            releaseWake();
-            try { stopService(new Intent(MainActivity.this, LqbForegroundService.class)); } catch (Throwable ignore) {}
+            /* [2.11.0] 多路生成时，只有最后一路结束才拆保活 */
+            if (workCount > 0) workCount--;
+            if (workCount <= 0) {
+                stopKick();
+                releaseWake();
+                try { stopService(new Intent(MainActivity.this, LqbForegroundService.class)); } catch (Throwable ignore) {}
+            }
             if (!isForeground || elapsedMs > 6000L) {
                 String head = (convTitle != null && convTitle.length() > 0) ? ("「" + convTitle + "」") : "";
                 String body = (digest != null && digest.length() > 0) ? digest : "AI 回复已完成";
@@ -762,6 +837,9 @@ public class MainActivity extends Activity {
         isForeground = true;
         // [v121] ⑯ 回到前台立刻恢复 JS 定时器（配合 onPause 的 resumeTimers，保证流式/定时不断）
         try { if (webView != null) webView.resumeTimers(); } catch (Throwable ignore) {}
+        /* [2.11.0] 回到前台：停掉原生心跳（省电），并立刻补敲一次 JS 自愈渲染。 */
+        try { stopKick(); } catch (Throwable ignore) {}
+        try { if (webView != null) webView.evaluateJavascript("window.__lqKick&&window.__lqKick()", null); } catch (Throwable ignore) {}
         // 用户从系统设置返回时，通知前端刷新权限状态
         if (webView != null) {
             webView.post(new Runnable() {

@@ -773,6 +773,29 @@ public class FrontLoader {
         // 先取一份「上次能启动的成品」——任何一步失败都能靠它秒开
         String cached = readCachedHtml(filesDir);
 
+        /* [v2.11.0] ★★ 有缓存就直接用，不再等网络。
+           原来无论有没有缓存都先跑 loadV3（远端清单重试 3 轮：4s→6s→8s + 睡眠），
+           弱网/无网时要干等十几秒才回退到缓存 —— 用户看到的就是「打开要卡半天」。
+           现在：缓存命中 → 毫秒级返回；新版丢到后台静默拉，下次启动生效。 */
+        if (cached != null && cached.length() > 1000) {
+            if (cb != null) cb.onStatus("正在启动…");
+            try {
+                Thread th = new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            String h2 = loadV3(PACK_URL_V3, CHUNK_URL_BASE,
+                                    new File(fDir, "chunks"), mcPath,
+                                    8000, null, fAm, System.currentTimeMillis() + 180000L);
+                            if (h2 != null && h2.length() > 1000) writeCachedHtml(fDir, h2);
+                        } catch (Throwable ig) {}
+                    }
+                });
+                th.setDaemon(true);
+                th.start();
+            } catch (Throwable ig) {}
+            return cached;
+        }
+
         // ① v3 增量：块齐时几乎零下载（只花 4 秒读 4KB 清单）
         //    硬时限 20 秒；超时/失败立刻返回 null，不再无限等
         try {
